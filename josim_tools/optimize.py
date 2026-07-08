@@ -1,8 +1,10 @@
 """ Optimization routines and containers """
 
-from typing import List, Optional, Tuple, Dict
+import math
+from typing import Any, List, Optional, Tuple, Dict
 from multiprocessing import cpu_count
 
+import attr
 import numpy as np
 np.seterr(divide='ignore', invalid='ignore')
 from scipy.optimize import differential_evolution, OptimizeResult
@@ -15,6 +17,253 @@ from .configuration import (
     OptimizerParameterConfiguration,
 )
 from .analysis import MarginAnalysis, print_margin_analysis_result, find_critical_margins
+
+
+# ---------------------------------------------------------------------------
+# qCS-style design centering (aether_sims fork, clean-room re-implementation)
+# ---------------------------------------------------------------------------
+
+def qcs_score(
+    margins: Dict[str, Tuple[float, float]],
+    asymmetry_weight: float = 0.25,
+) -> float:
+    """The qCS-style critical-margin score of a margin-analysis result.
+
+    ``margins`` maps each parameter to its failure-boundary multipliers
+    ``(lo, hi)`` around the current nominal (``lo < 1 < hi``, the format
+    returned by :meth:`MarginAnalysis.analyse`).  For each parameter the
+    one-sided relative margins are ``u = hi - 1`` and ``l = 1 - lo`` and the
+    per-parameter score is::
+
+        s_p = sqrt(u * l) - asymmetry_weight * abs(u - l)
+
+    the geometric mean of the two sides minus an asymmetry penalty.  The
+    overall score is ``min_p s_p`` (critical-margin style).  The TODO spec
+    pins the *form* of this objective but not the weight; ``0.25`` is this
+    implementation's default.
+
+    Degenerate intervals (``u`` or ``l`` <= 0) contribute a zero geometric
+    term (the asymmetry penalty still applies), so a parameter sitting on a
+    failure boundary scores <= 0.
+    """
+    if not margins:
+        raise ValueError("qcs_score requires at least one parameter margin")
+    score = float("inf")
+    for lo, hi in margins.values():
+        upper = hi - 1.0
+        lower = 1.0 - lo
+        geometric = math.sqrt(max(upper, 0.0) * max(lower, 0.0))
+        s_p = geometric - asymmetry_weight * abs(upper - lower)
+        if s_p < score:
+            score = s_p
+    return score
+
+
+def geometric_recenter(
+    nominals: Dict[str, float],
+    margins: Dict[str, Tuple[float, float]],
+) -> Dict[str, float]:
+    """Re-centred nominals: the geometric midpoint of each working interval.
+
+    In multiplier space the circuit works on ``[lo, hi]`` around the current
+    nominal, so the re-centring update is::
+
+        new_nominal = old_nominal * sqrt(lo * hi)
+
+    which is the midpoint of ``[ln lo, ln hi]`` in log-multiplier space.
+    """
+    out: Dict[str, float] = {}
+    for key, nominal in nominals.items():
+        lo, hi = margins[key]
+        out[key] = nominal * math.sqrt(lo * hi)
+    return out
+
+
+def _log_distance(point: Dict[str, float], origin: Dict[str, float]) -> float:
+    """Euclidean distance in log-multiplier space from ``origin``."""
+    return math.sqrt(
+        sum(math.log(point[key] / origin[key]) ** 2 for key in origin)
+    )
+
+
+@attr.s(auto_attribs=True, frozen=True, slots=True)
+class CenteringResult:
+    """ The result of a design-centering run """
+
+    nominals: Dict[str, float]
+    multipliers: Dict[str, float]
+    rounds: List[Dict[str, Any]]
+    score_before: float
+    score_after: float
+    converged: bool
+
+
+class DesignCenteringOptimizer:
+    """qCS-style design centering on top of :class:`MarginAnalysis`.
+
+    Clean-room re-implementation of the qCS design-centering methodology (no
+    qCS code available): each round runs a margin scan around the current
+    nominals, scores it with :func:`qcs_score`, and proposes the geometric
+    midpoint of every parameter's working interval
+    (:func:`geometric_recenter`).  A round is accepted only if the score does
+    not decrease; when the candidate and current scores tie within ``1e-3``
+    the point closer (in log-multiplier space) to the *original* starting
+    nominals wins (the Euclidean tie-break).
+
+    Termination (``converged`` flag):
+
+    * the largest per-parameter update satisfies
+      ``max_p |ln(sqrt(lo_p * hi_p))| < converge``  -> ``converged=True``;
+    * a candidate is rejected on score (the current point is the fixed point
+      of the deterministic accept rule at the scan resolution -- no further
+      move exists)  -> ``converged=True``;
+    * the candidate fails verification outright (the geometric update jumped
+      outside the working region, usually a sign of mis-set scan caps), or
+      ``max_rounds`` is exhausted while still accepting moves
+      -> ``converged=False``.
+
+    Parameters
+    ----------
+    verify_config, margin_config
+        Passed through to :class:`MarginAnalysis` for the scans.
+    parameters
+        Maps parameter name to its starting nominal value.
+    asymmetry_weight
+        Penalty weight in :func:`qcs_score` (the TODO spec pins the objective
+        form but not the weight; default 0.25).
+    converge
+        Convergence threshold on ``max_p |ln(update multiplier)|``.
+    max_rounds
+        Maximum number of re-centring rounds.
+    num_threads
+        Threads for the margin scans.  Forced to 1 when a custom ``verifier``
+        is injected (multiprocessing workers would silently rebuild a plain
+        Verifier from ``verify_config``).
+    verifier
+        Optional injected verifier (e.g. :class:`~josim_tools.verify.
+        ThermalVerifier`) used for both the margin scans and the candidate
+        pre-checks; default builds the plain spec-file ``Verifier``.
+    """
+
+    def __init__(
+        self,
+        verify_config: VerifyConfiguration,
+        margin_config: MarginAnalysisConfiguration,
+        parameters: Dict[str, float],
+        *,
+        asymmetry_weight: float = 0.25,
+        converge: float = 0.01,
+        max_rounds: int = 6,
+        num_threads: int = 1,
+        verifier=None,
+    ):
+        assert max_rounds >= 1
+        assert num_threads >= 1
+
+        self.parameters_ = dict(parameters)
+        self.asymmetry_weight_ = asymmetry_weight
+        self.converge_ = converge
+        self.max_rounds_ = max_rounds
+        self.num_threads_ = num_threads if verifier is None else 1
+        self.margin_analysis_ = MarginAnalysis(
+            verify_config, margin_config, verifier=verifier
+        )
+
+    # Tolerance below which two scores count as a tie (see class docstring).
+    tie_tolerance = 1e-3
+
+    def _analyse(self, nominals: Dict[str, float]) -> Dict[str, Tuple[float, float]]:
+        return self.margin_analysis_.analyse(nominals, self.num_threads_)
+
+    def center(self) -> CenteringResult:
+        """ Run the design-centering loop and return the re-centred nominals """
+
+        original = dict(self.parameters_)
+        current = dict(self.parameters_)
+
+        current_margins = self._analyse(current)
+        current_score = qcs_score(current_margins, self.asymmetry_weight_)
+        score_before = current_score
+
+        rounds: List[Dict[str, Any]] = [{
+            "nominals": dict(current),
+            "margins": dict(current_margins),
+            "score": current_score,
+            "accepted": True,
+        }]
+
+        converged = False
+
+        for _ in range(self.max_rounds_):
+            update = {
+                key: math.sqrt(lo * hi)
+                for key, (lo, hi) in current_margins.items()
+            }
+            max_log_update = max(abs(math.log(m)) for m in update.values())
+            if max_log_update < self.converge_:
+                converged = True
+                break
+
+            candidate = {
+                key: value * update[key] for key, value in current.items()
+            }
+
+            # The margin scan asserts a valid starting point; pre-check so a
+            # bad candidate is rejected instead of raising.
+            if not self.margin_analysis_.verifier_.verify(candidate):
+                rounds.append({
+                    "nominals": candidate,
+                    "margins": None,
+                    "score": None,
+                    "accepted": False,
+                })
+                break
+
+            candidate_margins = self._analyse(candidate)
+            candidate_score = qcs_score(candidate_margins, self.asymmetry_weight_)
+
+            # Accept only if the score does not decrease; within the tie
+            # tolerance the point closer to the original nominals (Euclidean
+            # distance in log-multiplier space) wins.
+            if candidate_score < current_score:
+                accepted = False
+            elif candidate_score - current_score <= self.tie_tolerance:
+                accepted = (
+                    _log_distance(candidate, original)
+                    < _log_distance(current, original)
+                )
+            else:
+                accepted = True
+
+            rounds.append({
+                "nominals": dict(candidate),
+                "margins": dict(candidate_margins),
+                "score": candidate_score,
+                "accepted": accepted,
+            })
+
+            if not accepted:
+                # Deterministic fixed point of the accept rule: re-running
+                # would propose (and reject) the same candidate again.
+                converged = True
+                break
+
+            current = candidate
+            current_margins = candidate_margins
+            current_score = candidate_score
+
+        multipliers = {
+            key: current[key] / original[key] for key in original
+        }
+
+        return CenteringResult(
+            nominals=current,
+            multipliers=multipliers,
+            rounds=rounds,
+            score_before=score_before,
+            score_after=current_score,
+            converged=converged,
+        )
 
 
 class NumpyVectorArray:

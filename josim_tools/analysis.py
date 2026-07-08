@@ -7,6 +7,7 @@ from multiprocessing.pool import Pool
 from multiprocessing import current_process
 from time import time
 
+import numpy as np
 from numpy.random import normal, seed
 from numpy import isclose
 
@@ -16,6 +17,20 @@ from .configuration import (
     MarginAnalysisConfiguration,
     MarginParameterConfiguration,
     YieldParameterConfiguration,
+)
+# Forked extension (spec P5.A / D5): the distribution interface + correlated
+# parameter groups live in their own pyjosim-free module; re-export them here so
+# ``from josim_tools.analysis import NormalDistribution`` keeps working and the
+# yield path can use log-normal / correlated sampling.
+from .distributions import (  # noqa: F401  (re-exported)
+    Distribution,
+    NormalDistribution,
+    LogNormalDistribution,
+    TruncatedNormalDistribution,
+    EmpiricalDistribution,
+    ParameterGroup,
+    sample_groups,
+    make_distribution,
 )
 
 
@@ -62,35 +77,10 @@ class Yield:
         return float(self.num_success_) / float(self.num_total())
 
 
-class NormalDistribution:
-    """ Normal distribution """
-
-    mean_: float
-    variance_: float
-
-    def __init__(self, mean: float, variance: float):
-        self.mean_ = mean
-        self.variance_ = variance
-
-    @property
-    def mean(self) -> float:
-        """ The mean of the distribution """
-        return self.mean_
-
-    @property
-    def variance(self) -> float:
-        """ The variance of the distribution """
-        return self.variance_
-
-    def sample(self) -> float:
-        """ Return a sample from the distribution """
-        return float(normal(self.mean_, self.variance_, 1))
-
-
 class YieldAnalysis(Yield):
     """ Class that does yield analysis """
 
-    distributions_: Dict[str, NormalDistribution]
+    distributions_: Dict[str, "Distribution"]
     verifier_: Optional[Verifier] = None
 
     verify_configuration_: VerifyConfiguration
@@ -101,14 +91,32 @@ class YieldAnalysis(Yield):
         self,
         verify_config: VerifyConfiguration,
         parameters: Dict[str, YieldParameterConfiguration],
+        *,
+        distributions: Optional[Dict[str, "Distribution"]] = None,
+        groups: Optional[List[ParameterGroup]] = None,
+        uncorrelated_worst_case: bool = False,
+        verifier: Optional[Verifier] = None,
     ):
-        distributions = {}
+        # Forked extension (spec D5): accept either explicit per-parameter
+        # ``distributions`` (e.g. log-normal for YBCO Ic) or correlated
+        # ``groups``; default to the upstream per-parameter NormalDistribution.
+        if distributions is not None:
+            built = dict(distributions)
+        else:
+            built = {}
+            for key, value in parameters.items():
+                built[key] = NormalDistribution(value.nominal, value.variance)
 
-        for key, value in parameters.items():
-            distributions[key] = NormalDistribution(value.nominal, value.variance)
-
-        self.distributions_ = distributions
+        self.distributions_ = built
+        self.groups_ = list(groups) if groups else None
+        self.uncorrelated_worst_case_ = uncorrelated_worst_case
         self.verify_configuration_ = verify_config
+        # Forked extension: an injected verifier (e.g. a thermal-aware
+        # ThermalVerifier) replaces the lazily-constructed default.  NOTE: with
+        # num_threads > 1 the multiprocessing workers rebuild a plain Verifier
+        # from ``verify_config`` (the injected object is not picklable), so
+        # injected verifiers should be used with num_threads == 1.
+        self.verifier_ = verifier
 
         self.seed_ = int(time())
 
@@ -118,6 +126,10 @@ class YieldAnalysis(Yield):
         # Random seed
         pid = current_process().pid
         seed(self.seed_ + pid)
+        # A dedicated Generator for the (forked) grouped/correlated path; the
+        # legacy per-parameter path keeps using the global RNG seeded above.
+        group_rng = (np.random.default_rng(self.seed_ + pid)
+                     if self.groups_ is not None else None)
 
         # Lazily create verifier
         if self.verifier_ is None:
@@ -131,13 +143,20 @@ class YieldAnalysis(Yield):
 
             failed = False
 
-            for key, value in self.distributions_.items():
-                sample = value.sample()
-
-                if sample <= 0:
+            if self.groups_ is not None:
+                parameters = sample_groups(
+                    self.groups_, group_rng,
+                    uncorrelated_worst_case=self.uncorrelated_worst_case_)
+                if any(v <= 0 for v in parameters.values()):
                     failed = True
+            else:
+                for key, value in self.distributions_.items():
+                    sample = value.sample()
 
-                parameters[key] = sample
+                    if sample <= 0:
+                        failed = True
+
+                    parameters[key] = sample
 
             if not failed:
                 try:
@@ -261,6 +280,8 @@ class MarginAnalysis:
         self,
         verify_configuration: VerifyConfiguration,
         margin_analysis_configuration: MarginAnalysisConfiguration,
+        *,
+        verifier: Optional[Verifier] = None,
     ):
         self.max_search = margin_analysis_configuration.max_search
         self.min_search = margin_analysis_configuration.min_search
@@ -268,6 +289,10 @@ class MarginAnalysis:
         self.binary_search_steps = margin_analysis_configuration.binary_search_steps
 
         self.verify_configuration_ = verify_configuration
+        # Forked extension: optional injected verifier (see YieldAnalysis).
+        # Only honoured in-process; num_threads > 1 workers rebuild a plain
+        # Verifier from the configuration.
+        self.verifier_ = verifier
 
     def analyse(
         self, nominal: Dict[str, float], num_threads: int = 1
